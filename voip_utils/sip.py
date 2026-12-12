@@ -518,6 +518,8 @@ class _OutgoingInvite:
     cseq: int
     ack_via: str | None = None
     expired: asyncio.TimerHandle | None = None
+    on_answer: Callable[[CallInfo], None] | None = None
+    on_end: Callable[[int | None], None] | None = None
 
 
 class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
@@ -546,8 +548,17 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
         destination: SipEndpoint,
         rtp_port: int,
         contact: Optional[SipEndpoint] = None,
+        *,
+        on_answer: Callable[[CallInfo], None] | None = None,
+        on_end: Callable[[int | None], None] | None = None,
     ) -> CallInfo:
-        """Make an outgoing call from the given source endpoint to the destination and contact endpoint, using the rtp_port for the local RTP port of the call."""
+        """Make an outgoing call from the given source endpoint to the destination and contact endpoint, using the rtp_port for the local RTP port of the call.
+
+        With on_answer, the caller owns the call and its media: the answer goes
+        to on_answer instead of on_call(), and on_hangup() and
+        remote_hangup_callback are not called for it. on_end gets the status
+        of a rejection, or None when the call ends in another way.
+        """
         if self.transport is None:
             raise RuntimeError("No transport available for outgoing call.")
 
@@ -622,15 +633,17 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
             local_cseq=cseq,
         )
         self._outgoing_calls[call_id] = _OutgoingInvite(
-            call, destination.uri, via, cseq
+            call, destination.uri, via, cseq, on_answer=on_answer, on_end=on_end
         )
         return call
 
     def hang_up(self, call_info: CallInfo):
         """Hang up the call when finished"""
+        invite = self._outgoing_calls.get(call_info.call_id)
         self._send_bye(call_info)
         self._end_outgoing_call(call_info.call_id)
-        self.on_hangup(call_info)
+        if invite is None or invite.on_answer is None:
+            self.on_hangup(call_info)
 
     def _send_bye(self, call_info: CallInfo):
         if self.transport is None:
@@ -697,7 +710,10 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
         call_id = call_info.call_id
         if invite := self._outgoing_calls.get(call_id):
+            invite.on_end = None
             self._expire_invite(call_id, invite)
+            if invite.on_answer is not None:
+                return
         self.on_hangup(call_info)
 
     def _expire_invite(self, call_id: str, invite: _OutgoingInvite):
@@ -706,6 +722,13 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
             invite.expired = asyncio.get_running_loop().call_later(
                 32, self._end_outgoing_call, call_id
             )
+
+    @staticmethod
+    def _notify_end(invite: _OutgoingInvite, status: int | None) -> None:
+        """Call on_end of an owned call once."""
+        on_end, invite.on_end = invite.on_end, None
+        if on_end is not None:
+            on_end(status)
 
     def _end_outgoing_call(self, call_id: str):
         """Register the end of an outgoing call."""
@@ -827,6 +850,13 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                     self._reject_invite(call_info)
                     return
 
+                invite = self._outgoing_calls.get(call_info.call_id)
+                if invite is not None and invite.on_answer is not None:
+                    # A re-INVITE in a dialog whose media the caller owns. A
+                    # rejection keeps the session as it is (RFC 3261 14.2).
+                    self._reject_invite(call_info)
+                    return
+
                 _LOGGER.debug("Detected OPUS payload type as %s", opus_payload_type)
                 self.on_call(call_info)
             elif method is None:
@@ -875,6 +905,7 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                 remote_rtp_port = rtp_info.rtp_port
                 opus_payload_type = rtp_info.payload_type
                 # We should remove the call from the outgoing calls dict now if it is there
+                invite = self._outgoing_calls.get(smsg.headers["call-id"])
                 self._end_outgoing_call(smsg.headers["call-id"])
                 ok_lines = [
                     "SIP/2.0 200 OK",
@@ -906,6 +937,10 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                 self.transport.sendto(ok_bytes, get_response_address(call_info))
                 # The transport might be used for incoming calls
                 # as well, so we should leave it open.
+
+                if invite is not None and invite.on_answer is not None:
+                    self._notify_end(invite, None)
+                    return
 
                 # Cleanup any necessary call state
                 self.on_hangup(call_info)
@@ -1017,6 +1052,7 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
         if not accepted:
             self._expire_invite(call_id, invite)
+            self._notify_end(invite, status)
             return
         if call.local_rtp_port is not None:
             return
@@ -1037,10 +1073,14 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
             _LOGGER.warning("No usable audio in SIP answer")
             self._send_bye(call)
             self._expire_invite(call_id, invite)
+            self._notify_end(invite, None)
             return
         call.caller_rtp_port, call.opus_payload_type = audio
         call.server_ip = rtp.rtp_ip
-        self.on_call(call)
+        if invite.on_answer is not None:
+            invite.on_answer(call)
+        else:
+            self.on_call(call)
 
     @abstractmethod
     def on_call(self, call_info: CallInfo):

@@ -14,6 +14,10 @@ Applications can set the advertised IPv4 address and the range of incoming RTP a
 
 Set `remote_hangup_callback` to receive a notification when the peer hangs up over SIP.
 
+### Call bridge
+
+`CallBridge` calls two SIP endpoints and relays the Opus audio between them, for example as an intercom. Each call has its own RTP port pair, and the ordinary call handling never sees the bridged calls. Pass `on_answer` and `on_end` to `outgoing_call` to own the media of an outgoing call.
+
 ### Bug fixes
 
 - Fix outgoing call setup, cancellation, and hangup with Asterisk. Preserve dialog tags, transaction branches, and request sequence numbers throughout the call.
