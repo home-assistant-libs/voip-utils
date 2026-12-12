@@ -129,7 +129,7 @@ class RtpOpusOutput:
     _rtp_timestamp: int = 0
     _rtp_ssrc: int = 0
 
-    _encoder: opuslib.api.encoder.Encoder = None
+    _encoder: opuslib.Encoder = None
     _audio_buffer: bytes = None  # type: ignore[assignment]
     _resample_state: Any = None
 
@@ -137,22 +137,31 @@ class RtpOpusOutput:
         self,
     ) -> None:
         """Initialize encoder and state."""
-        self.opus_bytes_per_frame = (
-            self.opus_frame_size * self.opus_width * self.opus_channels
-        )
-
-        # Set up OPUS encoder for VoIP
-        self._encoder = opuslib.api.encoder.create_state(
-            self.opus_rate,
-            self.opus_width,
-            opuslib.APPLICATION_VOIP,
-        )
+        self.set_channels(self.opus_channels)
 
         # Recommended to start from random offsets to aid encryption (RFC 3550)
         self._rtp_sequence_num = random.randint(0, 2**10)
         self._rtp_timestamp = random.randint(1, 2**10)
         self._rtp_ssrc = random.randint(0, 2**32 - 1)
 
+    def set_channels(self, channels: int) -> None:
+        """Create the encoder for a channel count, keeping the RTP stream state."""
+        if channels not in (1, 2):
+            raise ValueError("Only mono and stereo audio is supported")
+
+        self.opus_channels = channels
+        self.opus_bytes_per_frame = (
+            self.opus_frame_size * self.opus_width * self.opus_channels
+        )
+
+        # Set up OPUS encoder for VoIP
+        self._encoder = opuslib.Encoder(
+            self.opus_rate,
+            self.opus_channels,
+            opuslib.APPLICATION_VOIP,
+        )
+
+        # Buffered audio has the layout of the previous channel count
         self.reset()
 
     def reset(self):
@@ -164,12 +173,7 @@ class RtpOpusOutput:
         """Create RTP packet for silence frame."""
         audio_chunk = bytes(self.opus_bytes_per_frame)
         # Encode to OPUS packet
-        opus_bytes = opuslib.api.encoder.encode(
-            self._encoder,
-            audio_chunk,
-            self.opus_frame_size,
-            4000,  # recommended in opus docs
-        )
+        opus_bytes = self._encoder.encode(audio_chunk, self.opus_frame_size)
         # Add RTP header
         # See: https://en.wikipedia.org/wiki/Real-time_Transport_Protocol#Packet_header
         rtp_bytes = struct.pack(
@@ -216,13 +220,22 @@ class RtpOpusOutput:
             )
 
         if channels != self.opus_channels:
-            # Convert to stereo
-            audio_bytes = audioop.tostereo(
-                audio_bytes,
-                self.opus_width,
-                1.0,
-                1.0,
-            )
+            if self.opus_channels == 2:
+                # Convert to stereo
+                audio_bytes = audioop.tostereo(
+                    audio_bytes,
+                    self.opus_width,
+                    1.0,
+                    1.0,
+                )
+            else:
+                # Convert to mono
+                audio_bytes = audioop.tomono(
+                    audio_bytes,
+                    self.opus_width,
+                    0.5,
+                    0.5,
+                )
 
         self._audio_buffer += audio_bytes
         if is_end:
@@ -241,12 +254,7 @@ class RtpOpusOutput:
             ]
 
             # Encode to OPUS packet
-            opus_bytes = opuslib.api.encoder.encode(
-                self._encoder,
-                audio_chunk,
-                self.opus_frame_size,
-                4000,  # recommended in opus docs
-            )
+            opus_bytes = self._encoder.encode(audio_chunk, self.opus_frame_size)
 
             # Add RTP header
             # See: https://en.wikipedia.org/wiki/Real-time_Transport_Protocol#Packet_header
