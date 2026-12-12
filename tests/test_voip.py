@@ -284,6 +284,9 @@ def test_queue_audio():
         protocol.connection_made(transport)
         protocol.addr = ("127.0.0.1", 5004)
 
+        with pytest.raises(ValueError, match="whole PCM sample frames"):
+            protocol.queue_audio(bytes(321), 16000, 2, 1)
+
         # The last 5 ms must be padded and sent before the wait returns.
         for _ in range(6):
             protocol.queue_audio(chunk, 16000, 2, 1)

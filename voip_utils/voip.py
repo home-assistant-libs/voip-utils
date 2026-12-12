@@ -371,18 +371,23 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
     ) -> None:
         """Queue raw audio to send over RTP, without waiting for it to play.
 
-        Call this from the event loop. The chunks can have any size.
+        Call this from the event loop with whole PCM sample frames.
         """
         if not self._is_connected:
             _LOGGER.debug("Not connected, can't queue audio")
             return
+
+        if rate <= 0 or width not in (1, 2, 3, 4) or channels not in (1, 2):
+            raise ValueError("Invalid PCM format")
+        if len(audio_bytes) % (width * channels):
+            raise ValueError("Expected whole PCM sample frames")
 
         self._output_audio_queue.put_nowait(
             AudioOutputChunk(audio_bytes, rate, width, channels)
         )
 
     async def wait_for_queued_audio(self) -> None:
-        """Wait until all queued audio is sent, or the call has ended."""
+        """Pad the last partial frame and wait for playback or the end of the call."""
         if not self._is_connected:
             return
 
