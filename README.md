@@ -29,3 +29,16 @@ Override `is_valid_registration(registration)` to accept SIP REGISTER for approv
 ## Remote hangup
 
 Set `remote_hangup_callback` on the SIP protocol to receive the `CallInfo` when a remote SIP BYE ends a call.
+
+## Call bridge
+
+`CallBridge` calls two SIP endpoints from a `VoipDatagramProtocol` and relays the Opus audio between them.
+
+```python
+bridge = CallBridge(protocol, source, phone_a, phone_b, on_ended=on_ended)
+await bridge.start()  # Raises CallBridgeError on rejection or timeout
+...
+bridge.hang_up()
+```
+
+`start()` returns when both phones answer. When either phone hangs up over SIP, the bridge hangs up the other phone and calls `on_ended`. Each phone must send Opus from the media address in its answer. The bridge forwards RTCP on the port above each RTP port. DTMF, hold and media renegotiation are unsupported.
