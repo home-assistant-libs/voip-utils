@@ -835,3 +835,14 @@ def test_answer_still_declares_two_rtpmap_channels():
     protocol.answer(protocol.calls[0], 12345)
 
     assert b"a=rtpmap:121 opus/48000/2" in transport.sendto.call_args[0][0]
+
+
+def test_crlf_keep_alive_is_ignored(caplog):
+    """Yealink phones send a bare CRLF keep-alive every 30 s."""
+    protocol, transport = _connected_protocol()
+
+    protocol.datagram_received(b"\r\n\r\n", _PEER)
+
+    assert not protocol.calls
+    transport.sendto.assert_not_called()
+    assert "Unexpected error" not in caplog.text
