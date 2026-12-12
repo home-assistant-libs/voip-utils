@@ -8,6 +8,8 @@ import struct
 import opuslib_next as opuslib
 import pytest
 
+from voip_utils.const import OPUS_PAYLOAD_TYPE
+from voip_utils.error import RtpError
 from voip_utils.rtp_audio import RtpOpusInput, RtpOpusOutput
 
 
@@ -135,3 +137,82 @@ def test_rtp_opus_output_rejects_other_channel_counts():
     """Anything but mono and stereo is refused."""
     with pytest.raises(ValueError):
         RtpOpusOutput().set_channels(3)
+
+
+def _rtp_variant(
+    packet: bytes,
+    csrcs: int = 0,
+    extension: bytes | None = None,
+    padding: int = 0,
+) -> bytes:
+    """Rebuild an RTP packet with CSRCs, a header extension and/or padding."""
+    flags = packet[0] | csrcs
+    header = bytearray(packet[1:12])
+    header[0] |= 0x80  # marker bit
+    header += bytes(range(4 * csrcs))
+    if extension is not None:
+        flags |= 0x10
+        header += struct.pack(">HH", 0xBEDE, len(extension) // 4) + extension
+    trailer = b""
+    if padding:
+        flags |= 0x20
+        trailer = bytes(padding - 1) + bytes([padding])
+    return bytes([flags]) + bytes(header) + packet[12:] + trailer
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"csrcs": 2},
+        {"csrcs": 15},
+        {"extension": b""},
+        {"extension": bytes(range(8))},
+        {"padding": 1},
+        {"padding": 4},
+        {"csrcs": 1, "extension": bytes(4), "padding": 3},
+    ],
+)
+def test_rtp_opus_input_skips_optional_rtp_fields(variant):
+    """CSRCs, header extensions and padding do not change the decoded audio."""
+    packets = list(RtpOpusOutput().process_audio(_tone(0.1, 2), 48000, 2, 2))
+
+    plain_input = RtpOpusInput()
+    expected = [plain_input.process_packet(p, 48000, 2, 2) for p in packets]
+
+    variant_input = RtpOpusInput()
+    decoded = [
+        variant_input.process_packet(_rtp_variant(p, **variant), 48000, 2, 2)
+        for p in packets
+    ]
+    assert decoded == expected
+
+
+def _plain_header(flags: int = 0x80) -> bytes:
+    return struct.pack(">BBHLL", flags, OPUS_PAYLOAD_TYPE, 1, 2, 3)
+
+
+@pytest.mark.parametrize(
+    "packet",
+    [
+        _plain_header()[:11],
+        # Version 0 and version 1
+        _plain_header(0x00) + b"\x00",
+        _plain_header(0x40) + b"\x00",
+        # CSRC list longer than the packet
+        _plain_header(0x82) + bytes(4),
+        # Extension header truncated
+        _plain_header(0x90) + bytes(3),
+        # Extension longer than the packet
+        _plain_header(0x90) + struct.pack(">HH", 0xBEDE, 2) + bytes(4),
+        # Zero padding length
+        _plain_header(0xA0) + b"\xfc\x00",
+        # Padding longer than the payload
+        _plain_header(0xA0) + b"\xfc\x03",
+        # Padding into the header with no payload
+        _plain_header(0xA0),
+    ],
+)
+def test_rtp_opus_input_rejects_bad_lengths(packet):
+    """Malformed RTP packets raise RtpError."""
+    with pytest.raises(RtpError):
+        RtpOpusInput().process_packet(packet, 48000, 2, 2)

@@ -59,8 +59,8 @@ class RtpOpusInput:
             ">BBHLL", rtp_bytes[:12]
         )
 
-        if flags != 0b10000000:
-            raise RtpError("Padding and extension headers not supported")
+        if flags >> 6 != 2:
+            raise RtpError(f"Unsupported RTP version {flags >> 6}")
 
         payload_type &= 0x7F  # Remove marker bit
         if payload_type != self.opus_payload_type:
@@ -68,8 +68,28 @@ class RtpOpusInput:
                 f"Expected payload type {self.opus_payload_type}, got {payload_type}"
             )
 
-        # Assume no padding, extension headers, etc.
-        opus_bytes = rtp_bytes[12:]
+        # Skip the CSRC list and the header extension (RFC 3550, section 5.3.1)
+        payload_start = 12 + 4 * (flags & 0x0F)
+        if flags & 0x10:
+            if len(rtp_bytes) < payload_start + 4:
+                raise RtpError("RTP header extension is truncated")
+            (extension_words,) = struct.unpack(
+                ">H", rtp_bytes[payload_start + 2 : payload_start + 4]
+            )
+            payload_start += 4 + 4 * extension_words
+
+        payload_end = len(rtp_bytes)
+        if payload_end < payload_start:
+            raise RtpError("RTP header is longer than the packet")
+
+        if flags & 0x20:
+            # The last byte counts the padding bytes, itself included
+            padding = rtp_bytes[-1]
+            if padding == 0 or padding > payload_end - payload_start:
+                raise RtpError(f"Invalid RTP padding length {padding}")
+            payload_end -= padding
+
+        opus_bytes = rtp_bytes[payload_start:payload_end]
 
         # Decode into raw audio.
         # This will always be 48Khz stereo with 16-bit samples.
