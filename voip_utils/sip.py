@@ -572,6 +572,11 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                 _LOGGER.warning("Dropping SIP message from our own address: %s", addr)
                 return
 
+            if not data.strip():
+                # Keep-alive of only CRLFs, which phones like Yealink send
+                # every 30 s to keep NAT bindings open (RFC 5626)
+                return
+
             message = data.decode("utf-8")
             smsg = SipMessage.parse_sip(message)
             _LOGGER.debug(
