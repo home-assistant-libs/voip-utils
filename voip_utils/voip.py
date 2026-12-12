@@ -242,6 +242,16 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         self._pending_audio_events: set[threading.Event] = set()
         self._is_connected: bool = False
 
+    @property
+    def opus_payload_type(self) -> int:
+        """RTP payload type of the Opus audio."""
+        return self._rtp_output.opus_payload_type
+
+    @opus_payload_type.setter
+    def opus_payload_type(self, opus_payload_type: int) -> None:
+        self._rtp_input.opus_payload_type = opus_payload_type
+        self._rtp_output.opus_payload_type = opus_payload_type
+
     def disconnect(self):
         self._is_connected = False
         if self.transport is not None:
@@ -355,6 +365,28 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         else:
             _LOGGER.debug("Voip send audio finished sending")
 
+    def queue_audio(
+        self, audio_bytes: bytes, rate: int, width: int, channels: int
+    ) -> None:
+        """Queue raw audio to send over RTP, without waiting for it to play.
+
+        Call this from the event loop. The chunks can have any size.
+        """
+        if not self._is_connected:
+            _LOGGER.debug("Not connected, can't queue audio")
+            return
+
+        self._output_audio_queue.put_nowait(
+            AudioOutputChunk(audio_bytes, rate, width, channels)
+        )
+
+    async def wait_for_queued_audio(self) -> None:
+        """Wait until all queued audio is sent, or the call has ended."""
+        while self._is_connected and not (
+            self._output_audio_queue.empty() and self._rtp_queue.empty()
+        ):
+            await asyncio.sleep(0.020)
+
     def make_silence_frame(self):
         """Make a frame of silence to keep RTP alive."""
         return self._rtp_output.silence_frame()
@@ -364,11 +396,14 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         loop = asyncio.get_running_loop()
         next_send = loop.time()
         while self._is_connected:
-            try:
-                audio = self._output_audio_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-            else:
+            # A chunk shorter than a frame gives no RTP frame, so take chunks
+            # until there is a frame to send.
+            while self._rtp_queue.empty():
+                try:
+                    audio = self._output_audio_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
                 _LOGGER.debug("Got audio from output queue")
                 rtp = list(
                     self._rtp_output.process_audio(

@@ -246,3 +246,73 @@ def test_outgoing_call_rtp_address_must_be_an_ip_literal():
     call_info.server_ip = "proxy.example.com"
 
     assert _rtp_address(call_info) is None
+
+
+def test_opus_payload_type():
+    """The payload type applies to received and sent audio."""
+    protocol = MockRtpDatagramProtocol()
+    assert protocol.opus_payload_type == 123
+
+    protocol.opus_payload_type = 96
+
+    assert protocol.opus_payload_type == 96
+    assert protocol.make_silence_frame()[1] == 96
+
+    transport = Mock()
+    transport.is_closing.return_value = False
+    protocol.connection_made(transport)
+    # A packet with the previous payload type is dropped
+    protocol.datagram_received(_rtp_packet(123), ("127.0.0.1", 5004))
+    assert not protocol.chunks
+
+
+def _sent_frames(transport) -> list[bytes]:
+    return [call.args[0] for call in transport.sendto.call_args_list]
+
+
+def test_queue_audio():
+    """Queued chunks shorter than a frame are sent without silence between."""
+    silence = b"silence"
+    # 10 ms of 16 kHz mono audio, half an RTP frame
+    chunk = bytes(320)
+
+    async def run():
+        protocol = NullRtpDatagramProtocol()
+        protocol.make_silence_frame = Mock(return_value=silence)
+        transport = Mock()
+        transport.is_closing.return_value = False
+        protocol.connection_made(transport)
+        protocol.addr = ("127.0.0.1", 5004)
+
+        # The resampler holds back a few samples, so 7 chunks give 3 frames
+        for _ in range(7):
+            protocol.queue_audio(chunk, 16000, 2, 1)
+        await protocol.wait_for_queued_audio()
+
+        frames = _sent_frames(transport)
+        protocol.disconnect()
+        return frames
+
+    frames = asyncio.run(run())
+
+    assert len(frames) >= 3
+    assert silence not in frames[:3]
+    assert all(frame == silence for frame in frames[3:])
+
+
+def test_queue_audio_not_connected():
+    """Audio is not queued without a call, and there is nothing to wait for."""
+
+    async def run():
+        protocol = NullRtpDatagramProtocol()
+        protocol.queue_audio(bytes(640), 16000, 2, 1)
+        assert protocol._output_audio_queue.empty()  # pylint: disable=protected-access
+
+        transport = Mock()
+        transport.is_closing.return_value = False
+        protocol.connection_made(transport)
+        protocol.queue_audio(bytes(640), 16000, 2, 1)
+        protocol.disconnect()
+        await asyncio.wait_for(protocol.wait_for_queued_audio(), 1)
+
+    asyncio.run(run())
