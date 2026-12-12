@@ -717,3 +717,14 @@ def test_datagram_from_our_own_address_is_dropped():
 
     assert not protocol.calls
     transport.sendto.assert_not_called()
+
+
+def test_crlf_keep_alive_is_ignored(caplog):
+    """Yealink phones send a bare CRLF keep-alive every 30 s."""
+    protocol, transport = _connected_protocol()
+
+    protocol.datagram_received(b"\r\n\r\n", _PEER)
+
+    assert not protocol.calls
+    transport.sendto.assert_not_called()
+    assert "Unexpected error" not in caplog.text

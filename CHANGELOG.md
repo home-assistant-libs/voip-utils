@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Ignore SIP keep-alives of only CRLFs (RFC 5626), which Yealink phones send every 30 s and which logged an error each time
+
 ## 0.5.1
 
 - Fix SSRC and timestamp resets across audio chunks and resets
