@@ -240,7 +240,7 @@ class RtpOpusOutput:
         self._audio_buffer += audio_bytes
         if is_end:
             # Pad with silence
-            bytes_missing = len(self._audio_buffer) % self.opus_bytes_per_frame
+            bytes_missing = -len(self._audio_buffer) % self.opus_bytes_per_frame
             if bytes_missing > 0:
                 self._audio_buffer += bytes(bytes_missing)
 

@@ -249,6 +249,16 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         self._pending_audio_events: set[threading.Event] = set()
         self._is_connected: bool = False
 
+    @property
+    def opus_payload_type(self) -> int:
+        """RTP payload type of the Opus audio."""
+        return self._rtp_output.opus_payload_type
+
+    @opus_payload_type.setter
+    def opus_payload_type(self, opus_payload_type: int) -> None:
+        self._rtp_input.opus_payload_type = opus_payload_type
+        self._rtp_output.opus_payload_type = opus_payload_type
+
     def disconnect(self):
         self._is_connected = False
         if self.transport is not None:
@@ -276,6 +286,7 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         self._clear_queue(self._audio_queue)
         self._clear_queue(self._output_audio_queue)
         self._clear_queue(self._rtp_queue)
+        self._rtp_output.reset()
 
         self._pending_audio_events.clear()
 
@@ -366,6 +377,42 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         """Set the number of OPUS channels sent to the other party."""
         self._rtp_output.set_channels(channels)
 
+    def queue_audio(
+        self, audio_bytes: bytes, rate: int, width: int, channels: int
+    ) -> None:
+        """Queue raw audio to send over RTP, without waiting for it to play.
+
+        Call this from the event loop with whole PCM sample frames.
+        """
+        if not self._is_connected:
+            _LOGGER.debug("Not connected, can't queue audio")
+            return
+
+        if rate <= 0 or width not in (1, 2, 3, 4) or channels not in (1, 2):
+            raise ValueError("Invalid PCM format")
+        if len(audio_bytes) % (width * channels):
+            raise ValueError("Expected whole PCM sample frames")
+
+        self._output_audio_queue.put_nowait(
+            AudioOutputChunk(audio_bytes, rate, width, channels)
+        )
+
+    async def wait_for_queued_audio(self) -> None:
+        """Pad the last partial frame and wait for playback or the end of the call."""
+        if not self._is_connected:
+            return
+
+        output = self._rtp_output
+        self._output_audio_queue.put_nowait(
+            AudioOutputChunk(
+                b"", output.opus_rate, output.opus_width, output.opus_channels, True
+            )
+        )
+        while self._is_connected and not (
+            self._output_audio_queue.empty() and self._rtp_queue.empty()
+        ):
+            await asyncio.sleep(0.020)
+
     def make_silence_frame(self):
         """Make a frame of silence to keep RTP alive."""
         return self._rtp_output.silence_frame()
@@ -375,11 +422,14 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         loop = asyncio.get_running_loop()
         next_send = loop.time()
         while self._is_connected:
-            try:
-                audio = self._output_audio_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-            else:
+            # A chunk shorter than a frame gives no RTP frame, so take chunks
+            # until there is a frame to send.
+            while self._rtp_queue.empty():
+                try:
+                    audio = self._output_audio_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
                 _LOGGER.debug("Got audio from output queue")
                 rtp = list(
                     self._rtp_output.process_audio(
