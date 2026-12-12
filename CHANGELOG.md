@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Desk phone registration
+
+Applications can accept SIP REGISTER for approved phones with `is_valid_registration`. The default policy refuses registration.
+
+### Media ports and addressing
+
+Applications can set the advertised IPv4 address and the range of incoming RTP and RTCP ports for use behind NAT or in containers. Callers can use a hostname in the Request-URI.
+
+### Remote hangup notification
+
+Set `remote_hangup_callback` to receive a notification when the peer hangs up over SIP.
+
+### Bug fixes
+
+- Fix outgoing call setup, cancellation, and hangup with Asterisk. Preserve dialog tags, transaction branches, and request sequence numbers throughout the call.
+- Reject an incoming call with SIP 488 when the caller offers no compatible Opus audio.
+- Decode RTP audio with padding, extensions, or contributing source identifiers.
+
 ## 0.6.0
 
 - Add `queue_audio` and `wait_for_queued_audio` to `RtpDatagramProtocol`, to send audio from the event loop without blocking a thread

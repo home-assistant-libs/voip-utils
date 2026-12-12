@@ -3,7 +3,7 @@
 import asyncio
 import socket
 import struct
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import opuslib_next as opuslib
 import pytest
@@ -118,13 +118,16 @@ def _rtp_address(call_info):
 
     async def run():
         protocol = MockVoipDatagramProtocol()
-        await protocol._create_rtp_server(  # pylint: disable=protected-access
-            protocol.valid_protocol_factory, call_info, "127.0.0.1", _free_port_pair()
+        rtp_protocol = (
+            await protocol._create_rtp_server(  # pylint: disable=protected-access
+                protocol.valid_protocol_factory,
+                call_info,
+                "127.0.0.1",
+                _free_port_pair(),
+            )
         )
-        rtp_protocol = protocol._rtp_protocol  # pylint: disable=protected-access
         addr = rtp_protocol.addr
         rtp_protocol.disconnect()
-        protocol._rtcp_protocol.disconnect()  # pylint: disable=protected-access
         return addr
 
     return asyncio.run(run())
@@ -142,6 +145,10 @@ def _on_call(call_info):
 
         protocol.on_call(call_info)
         await asyncio.sleep(0)
+
+        # The stub does not take over the allocated sockets
+        for sock in protocol._create_rtp_server.call_args.args[4] or ():
+            sock.close()
 
         return protocol.answer
 
@@ -224,7 +231,7 @@ def test_rtp_allocator_gives_up_instead_of_spinning():
         local_endpoint=get_sip_endpoint("192.168.1.10"),
         caller_rtp_port=5004,
         server_ip="192.168.1.10",
-        headers={},
+        headers={"call-id": "100"},
     )
 
     _NoFreePairSocket.binds = 0
@@ -368,3 +375,147 @@ def test_queue_audio_not_connected():
         await asyncio.wait_for(protocol.wait_for_queued_audio(), 1)
 
     asyncio.run(run())
+
+
+def _free_even_ports(count: int) -> int:
+    """Find an even port where it and the count - 1 ports above it are free."""
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("", 0))
+            first_port = sock.getsockname()[1]
+        if first_port % 2 or first_port + count > 65536:
+            continue
+        try:
+            for port in range(first_port, first_port + count):
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.bind(("", port))
+        except OSError:
+            continue
+        return first_port
+
+
+def _ranged_protocol(rtp_port_range):
+    protocol = VoipDatagramProtocol(
+        SdpInfo("username", 5, "session", "version"),
+        lambda call_info, rtcp_state: NullRtpDatagramProtocol(rtcp_state=rtcp_state),
+        rtp_port_range=rtp_port_range,
+    )
+    protocol.connection_made(Mock())
+    protocol.answer = Mock()
+    return protocol
+
+
+def test_rtp_port_range_is_held_until_hangup():
+    """A call keeps its pair from the range, so a second call cannot get it.
+
+    When the range is used up the call fails, and hanging up frees the pair.
+    """
+    port = _free_even_ports(2)
+
+    async def run():
+        # pylint: disable=protected-access
+        protocol = _ranged_protocol((port, port + 1))
+
+        protocol.on_call(_call_info())
+        # The pair is taken before the RTP server task has run
+        second_call = _call_info()
+        second_call.headers["call-id"] = "101"
+        with pytest.raises(VoipError):
+            protocol.on_call(second_call)
+        await asyncio.gather(*protocol._tasks)
+        protocol.answer.assert_called_once_with(ANY, port)
+
+        protocol.on_hangup(_call_info())
+        await asyncio.sleep(0)
+        protocol.on_call(_call_info())
+        await asyncio.gather(*protocol._tasks)
+        assert protocol.answer.call_count == 2
+        protocol.on_hangup(_call_info())
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_rtp_port_range_skips_a_taken_pair():
+    """A pair with a port in use is skipped, and RTP ports stay even."""
+    port = _free_even_ports(4)
+
+    async def run():
+        # pylint: disable=protected-access
+        protocol = _ranged_protocol((port - 1, port + 3))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("", port + 1))
+            protocol.on_call(_call_info())
+        await asyncio.gather(*protocol._tasks)
+        protocol.answer.assert_called_once_with(ANY, port + 2)
+        protocol.on_hangup(_call_info())
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_rtp_disconnect_releases_only_its_dialog_ports():
+    port = _free_even_ports(4)
+
+    async def run():
+        # pylint: disable=protected-access
+        media = []
+
+        def factory(call_info, rtcp_state):
+            protocol = NullRtpDatagramProtocol(rtcp_state=rtcp_state)
+            media.append(protocol)
+            return protocol
+
+        protocol = _ranged_protocol((port, port + 3))
+        protocol.valid_protocol_factory = factory
+        first = _call_info()
+        second = _call_info()
+        second.headers["call-id"] = "101"
+        protocol.on_call(first)
+        protocol.on_call(second)
+        await asyncio.gather(*protocol._tasks)
+        media[0].disconnect()
+        await asyncio.sleep(0)
+        protocol.on_hangup(first)
+        assert media[1].transport is not None
+        protocol.on_call(first)
+        await asyncio.gather(*protocol._tasks)
+        assert protocol.answer.call_args.args[1] == port
+        protocol.on_hangup(first)
+        protocol.on_hangup(second)
+
+    asyncio.run(run())
+
+
+def test_rtp_sockets_are_closed_when_the_rtp_server_fails():
+    """Ports allocated for a call are released if its RTP server cannot start."""
+    port = _free_even_ports(2)
+
+    def failing_factory(call_info, rtcp_state):
+        raise RuntimeError("no protocol")
+
+    async def run():
+        # pylint: disable=protected-access
+        protocol = _ranged_protocol((port, port + 1))
+        sockets = protocol._allocate_rtp_sockets()
+        with pytest.raises(RuntimeError):
+            await protocol._create_rtp_server(
+                failing_factory, _call_info(), "", port, sockets
+            )
+        assert sockets[0].fileno() == -1
+        await asyncio.sleep(0)
+        # Both ports can be bound again
+        rtp_sock, rtcp_sock = protocol._allocate_rtp_sockets()
+        assert rtp_sock.getsockname()[1] == port
+        rtp_sock.close()
+        rtcp_sock.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "rtp_port_range", [(0, 10), (10001, 10000), (10001, 10001), (65535, 65536)]
+)
+def test_invalid_rtp_port_range(rtp_port_range):
+    with pytest.raises(ValueError):
+        _ranged_protocol(rtp_port_range)

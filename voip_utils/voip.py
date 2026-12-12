@@ -57,14 +57,33 @@ class VoipDatagramProtocol(SipDatagramProtocol):
         sdp_info: SdpInfo,
         valid_protocol_factory: CallProtocolFactory,
         invalid_protocol_factory: Optional[CallProtocolFactory] = None,
+        *,
+        advertised_ip: Optional[str] = None,
+        rtp_port_range: Optional[tuple[int, int]] = None,
     ) -> None:
-        """Set up VoIP call handler."""
-        super().__init__(sdp_info)
+        """Set up VoIP call handler.
+
+        rtp_port_range is the inclusive (first, last) range of UDP ports for the
+        media of incoming calls, such as the ports a container publishes. Each
+        call takes an even RTP port and the RTCP port above it. Without it, the
+        operating system picks the ports.
+        """
+        super().__init__(sdp_info, advertised_ip=advertised_ip)
+        self._rtp_ports: Optional[range] = None
+        if rtp_port_range is not None:
+            first_port, last_port = rtp_port_range
+            if not 1 <= first_port <= last_port <= 65535:
+                raise ValueError(f"Invalid RTP port range: {rtp_port_range}")
+            # RTP ports are even, with RTCP on the odd port above (RFC 3550)
+            self._rtp_ports = range(first_port + first_port % 2, last_port, 2)
+            if not self._rtp_ports:
+                raise ValueError(
+                    f"RTP port range has no RTP/RTCP port pair: {rtp_port_range}"
+                )
         self.valid_protocol_factory = valid_protocol_factory
         self.invalid_protocol_factory = invalid_protocol_factory
         self._tasks: Set[asyncio.Future[Any]] = set()
-        self._rtp_protocol: Optional[RtpDatagramProtocol] = None
-        self._rtcp_protocol: Optional[RtcpDatagramProtocol] = None
+        self._media_calls: dict[str, tuple[int, Callable[[], object]]] = {}
 
     def is_valid_call(self, call_info: CallInfo) -> bool:
         """Filter calls."""
@@ -72,6 +91,11 @@ class VoipDatagramProtocol(SipDatagramProtocol):
 
     def on_call(self, call_info: CallInfo):
         """Answer incoming calls and start RTP server on a random port."""
+        call_id = call_info.call_id
+        if call_id in self._media_calls:
+            if call_info.local_rtp_port is None:
+                self.answer(call_info, self._media_calls[call_id][0])
+            return
         protocol_factory = (
             self.valid_protocol_factory
             if self.is_valid_call(call_info)
@@ -86,43 +110,12 @@ class VoipDatagramProtocol(SipDatagramProtocol):
         is_outgoing_call = call_info.local_rtp_port is not None
 
         rtp_ip = ""
+        sockets: Optional[tuple[socket.socket, socket.socket]] = None
         if call_info.local_rtp_port is None:
-            # Find free RTP/RTCP ports
-            rtp_port = 0
-
-            # Bounded: this runs on the event loop, so an unbounded search
-            # under port pressure would stall every other call rather than
-            # failing just this one.
-            for _ in range(_RTP_PORT_ATTEMPTS):
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.setblocking(False)
-
-                # Bind to a random UDP port
-                sock.bind(("", 0))
-                rtp_ip, rtp_port = sock.getsockname()
-
-                # Close socket to free port for re-use
-                sock.close()
-
-                # Check that the next port up is available for RTCP
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                try:
-                    sock.bind(("", rtp_port + 1))
-
-                    # Will be opened again below
-                    sock.close()
-
-                    # Found our ports
-                    break
-                except OSError:
-                    # RTCP port is taken
-                    sock.close()
-            else:
-                raise VoipError(
-                    "No free RTP/RTCP port pair found after "
-                    f"{_RTP_PORT_ATTEMPTS} attempts"
-                )
-
+            # The sockets stay bound until the RTP server takes them over, so
+            # concurrent calls cannot be given the same ports.
+            sockets = self._allocate_rtp_sockets()
+            rtp_ip, rtp_port = sockets[0].getsockname()[:2]
         else:
             rtp_ip = call_info.local_rtp_ip if call_info.local_rtp_ip else ""
             rtp_port = call_info.local_rtp_port
@@ -136,10 +129,26 @@ class VoipDatagramProtocol(SipDatagramProtocol):
 
         # Handle RTP packets in RTP server
         rtp_task = asyncio.create_task(
-            self._create_rtp_server(protocol_factory, call_info, rtp_ip, rtp_port)
+            self._create_rtp_server(
+                protocol_factory, call_info, rtp_ip, rtp_port, sockets
+            )
         )
         self._tasks.add(rtp_task)
-        rtp_task.add_done_callback(self._tasks.remove)
+
+        cancel_setup = rtp_task.cancel
+
+        def setup_finished(task):
+            self._tasks.discard(task)
+            if task.cancelled() or task.exception() is not None:
+                if self._media_calls.get(call_id) == (rtp_port, cancel_setup):
+                    self._media_calls.pop(call_id)
+                for sock in sockets or ():
+                    sock.close()
+                if not task.cancelled():
+                    _LOGGER.error("RTP setup failed: %s", task.exception())
+
+        self._media_calls[call_id] = (rtp_port, cancel_setup)
+        rtp_task.add_done_callback(setup_finished)
 
         if not is_outgoing_call:
             # Tell caller to start sending/receiving RTP audio.
@@ -148,17 +157,56 @@ class VoipDatagramProtocol(SipDatagramProtocol):
             # the remote end.
             self.answer(call_info, rtp_port)
 
+    def _allocate_rtp_sockets(self) -> tuple[socket.socket, socket.socket]:
+        """Bind sockets to a free RTP port and the RTCP port above it."""
+        if self._rtp_ports is None:
+            # Bounded: this runs on the event loop, so an unbounded search
+            # under port pressure would stall every other call rather than
+            # failing just this one.
+            for _ in range(_RTP_PORT_ATTEMPTS):
+                rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                # Bind to a random UDP port
+                rtp_sock.bind(("", 0))
+                if sockets := self._bind_rtcp_socket(rtp_sock):
+                    return sockets
+            raise VoipError(
+                "No free RTP/RTCP port pair found after "
+                f"{_RTP_PORT_ATTEMPTS} attempts"
+            )
+
+        for rtp_port in self._rtp_ports:
+            rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                rtp_sock.bind(("", rtp_port))
+            except OSError:
+                rtp_sock.close()
+                continue
+            if sockets := self._bind_rtcp_socket(rtp_sock):
+                return sockets
+        raise VoipError(
+            "No free RTP/RTCP port pair in range "
+            f"{self._rtp_ports.start}-{self._rtp_ports.stop}"
+        )
+
+    @staticmethod
+    def _bind_rtcp_socket(
+        rtp_sock: socket.socket,
+    ) -> Optional[tuple[socket.socket, socket.socket]]:
+        """Bind the port above rtp_sock for RTCP, or close rtp_sock."""
+        rtcp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            rtcp_sock.bind(("", rtp_sock.getsockname()[1] + 1))
+        except OSError:
+            rtcp_sock.close()
+            rtp_sock.close()
+            return None
+        return rtp_sock, rtcp_sock
+
     def on_hangup(self, call_info: CallInfo):
         """Handle the end of a call."""
-        _LOGGER.debug("Clean up RTP/RTCP resources on hangup")
-        if self._rtcp_protocol:
-            _LOGGER.debug("Shutting down RTCP protocol")
-            self._rtcp_protocol.disconnect()
-            self._rtcp_protocol = None
-        if self._rtp_protocol:
-            _LOGGER.debug("Shutting down RTP protocol")
-            self._rtp_protocol.disconnect()
-            self._rtp_protocol = None
+        call_id = call_info.call_id
+        if media := self._media_calls.pop(call_id, None):
+            media[1]()
 
     async def _create_rtp_server(
         self,
@@ -166,6 +214,7 @@ class VoipDatagramProtocol(SipDatagramProtocol):
         call_info: CallInfo,
         rtp_ip: str,
         rtp_port: int,
+        sockets: Optional[tuple[socket.socket, socket.socket]] = None,
     ):
         # Shared state between RTP/RTCP servers
         rtcp_state = RtcpState()
@@ -177,22 +226,46 @@ class VoipDatagramProtocol(SipDatagramProtocol):
             # requirements. Done here so that even the first frame respects them.
             protocol = protocol_factory(call_info, rtcp_state)
             if isinstance(protocol, RtpDatagramProtocol):
+                if protocol.on_disconnect is not None:
+                    raise VoipError("RTP protocol already belongs to a call")
                 protocol.set_output_channels(call_info.opus_channels)
             return protocol
 
-        # RTCP server
-        _, rtcp_protocol = await loop.create_datagram_endpoint(
-            lambda: RtcpDatagramProtocol(rtcp_state),
-            (rtp_ip, rtp_port + 1),
-        )
-        self._rtcp_protocol = cast(RtcpDatagramProtocol, rtcp_protocol)
+        rtp_sock, rtcp_sock = sockets if sockets is not None else (None, None)
+        rtcp_transport = None
+        try:
+            # RTCP server
+            rtcp_transport, rtcp_protocol = await loop.create_datagram_endpoint(
+                lambda: RtcpDatagramProtocol(rtcp_state),
+                **_endpoint_address(rtcp_sock, (rtp_ip, rtp_port + 1)),
+            )
+            # The transport owns the socket now
+            rtcp_sock = None
 
-        # RTP server
-        _, rtp_protocol = await loop.create_datagram_endpoint(
-            create_rtp_protocol,
-            (rtp_ip, rtp_port),
-        )
-        self._rtp_protocol = cast(RtpDatagramProtocol, rtp_protocol)
+            # RTP server
+            _, rtp_protocol = await loop.create_datagram_endpoint(
+                create_rtp_protocol,
+                **_endpoint_address(rtp_sock, (rtp_ip, rtp_port)),
+            )
+            rtp_sock = None
+            rtp = cast(RtpDatagramProtocol, rtp_protocol)
+            rtcp = cast(RtcpDatagramProtocol, rtcp_protocol)
+            call_id = call_info.call_id
+
+            def release_ports():
+                rtcp.disconnect()
+                self._media_calls.pop(call_id, None)
+
+            rtp.on_disconnect = release_ports
+            self._media_calls[call_id] = (rtp_port, rtp.disconnect)
+            rtcp_transport = None
+        finally:
+            if rtcp_transport is not None:
+                rtcp_transport.close()
+            # Release the ports of a call whose RTP server did not start
+            for sock in (rtp_sock, rtcp_sock):
+                if sock is not None:
+                    sock.close()
 
         if (
             call_info.local_rtp_port is not None
@@ -206,8 +279,16 @@ class VoipDatagramProtocol(SipDatagramProtocol):
             # even the silence frames that keep the RTP stream alive -- until the
             # remote party sends to us first. A callee that only listens, such as
             # a PSTN gateway playing a one-way announcement, never does.
-            self._rtp_protocol.addr = (call_info.server_ip, call_info.caller_rtp_port)
-            _LOGGER.debug("Sending RTP to %s", self._rtp_protocol.addr)
+            rtp.addr = (call_info.server_ip, call_info.caller_rtp_port)
+            _LOGGER.debug("Sending RTP to %s", rtp.addr)
+        return rtp
+
+
+def _endpoint_address(
+    sock: Optional[socket.socket], local_addr: tuple[str, int]
+) -> dict[str, Any]:
+    """Get create_datagram_endpoint() arguments for a bound socket or address."""
+    return {"sock": sock} if sock is not None else {"local_addr": local_addr}
 
 
 class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
@@ -224,6 +305,7 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
     ) -> None:
         """Set up RTP server."""
         self.rtcp_state = rtcp_state
+        self.on_disconnect: Callable[[], None] | None = None
 
         if self.rtcp_state is not None:
             # Automatically disconnect when BYE is received over RTCP
@@ -261,6 +343,10 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
     def disconnect(self):
         self._is_connected = False
+        release_ports = self.on_disconnect
+        if release_ports is not None:
+            self.on_disconnect = None
+            release_ports()  # pylint: disable=not-callable
         if self.transport is not None:
             _LOGGER.debug("Closing RTP transport")
             self.transport.close()
@@ -279,6 +365,7 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         if self._sender_task is not None and not self._sender_task.done():
             _LOGGER.debug("Cancelling still-running sender task on disconnect")
             self._sender_task.cancel()
+        self._sender_task = None
 
         for event in self._pending_audio_events:
             event.set()
@@ -471,7 +558,8 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
     def _output_finished(self, task: asyncio.Task) -> None:
         """Cleanup after output loop completes."""
         _LOGGER.debug("Clearing sender task")
-        self._sender_task = None
+        if self._sender_task is task:
+            self._sender_task = None
 
     @staticmethod
     def _clear_queue(queue: asyncio.Queue) -> None:
