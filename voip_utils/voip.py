@@ -279,6 +279,7 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         self._clear_queue(self._audio_queue)
         self._clear_queue(self._output_audio_queue)
         self._clear_queue(self._rtp_queue)
+        self._rtp_output.reset()
 
         self._pending_audio_events.clear()
 
@@ -382,6 +383,15 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
     async def wait_for_queued_audio(self) -> None:
         """Wait until all queued audio is sent, or the call has ended."""
+        if not self._is_connected:
+            return
+
+        output = self._rtp_output
+        self._output_audio_queue.put_nowait(
+            AudioOutputChunk(
+                b"", output.opus_rate, output.opus_width, output.opus_channels, True
+            )
+        )
         while self._is_connected and not (
             self._output_audio_queue.empty() and self._rtp_queue.empty()
         ):

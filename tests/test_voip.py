@@ -284,9 +284,10 @@ def test_queue_audio():
         protocol.connection_made(transport)
         protocol.addr = ("127.0.0.1", 5004)
 
-        # The resampler holds back a few samples, so 7 chunks give 3 frames
-        for _ in range(7):
+        # The last 5 ms must be padded and sent before the wait returns.
+        for _ in range(6):
             protocol.queue_audio(chunk, 16000, 2, 1)
+        protocol.queue_audio(chunk[:160], 16000, 2, 1)
         await protocol.wait_for_queued_audio()
 
         frames = _sent_frames(transport)
@@ -295,9 +296,9 @@ def test_queue_audio():
 
     frames = asyncio.run(run())
 
-    assert len(frames) >= 3
-    assert silence not in frames[:3]
-    assert all(frame == silence for frame in frames[3:])
+    assert len(frames) >= 4
+    assert silence not in frames[:4]
+    assert all(frame == silence for frame in frames[4:])
 
 
 def test_queue_audio_not_connected():
