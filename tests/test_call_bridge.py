@@ -314,6 +314,23 @@ def test_audio_is_relayed_both_ways():
     _run(test)
 
 
+def test_simultaneous_hangups_stay_in_the_bridge():
+    """Both phones can send BYE before either receives the bridge's reply."""
+
+    async def test(setup: _Setup):
+        bridge = setup.bridge()
+        await bridge.start()
+        for phone in (setup.phone_a, setup.phone_b):
+            phone.send_in_dialog("BYE")
+        for phone in (setup.phone_a, setup.phone_b):
+            reply = await asyncio.wait_for(phone.responses.get(), _TIMEOUT)
+            assert reply.code == "200"
+        setup.on_ended.assert_called_once_with()
+        assert not bridge.is_connected
+
+    _run(test)
+
+
 def test_hang_up():
     """Hanging up the bridge ends both calls."""
 

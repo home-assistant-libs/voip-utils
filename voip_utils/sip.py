@@ -641,9 +641,13 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
         """Hang up the call when finished"""
         invite = self._outgoing_calls.get(call_info.call_id)
         self._send_bye(call_info)
+        if invite is not None and invite.on_answer is not None:
+            # The peer may have sent its own BYE before our BYE arrived.
+            invite.on_end = None
+            self._expire_invite(call_info.call_id, invite)
+            return
         self._end_outgoing_call(call_info.call_id)
-        if invite is None or invite.on_answer is None:
-            self.on_hangup(call_info)
+        self.on_hangup(call_info)
 
     def _send_bye(self, call_info: CallInfo):
         if self.transport is None:
@@ -904,9 +908,7 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                 remote_rtp_ip = rtp_info.rtp_ip
                 remote_rtp_port = rtp_info.rtp_port
                 opus_payload_type = rtp_info.payload_type
-                # We should remove the call from the outgoing calls dict now if it is there
                 invite = self._outgoing_calls.get(smsg.headers["call-id"])
-                self._end_outgoing_call(smsg.headers["call-id"])
                 ok_lines = [
                     "SIP/2.0 200 OK",
                     f"Via: {smsg.headers['via']}",
@@ -939,10 +941,12 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                 # as well, so we should leave it open.
 
                 if invite is not None and invite.on_answer is not None:
+                    self._expire_invite(call_info.call_id, invite)
                     self._notify_end(invite, None)
                     return
 
                 # Cleanup any necessary call state
+                self._end_outgoing_call(call_info.call_id)
                 self.on_hangup(call_info)
                 if self.remote_hangup_callback is not None:
                     self.remote_hangup_callback(call_info)
