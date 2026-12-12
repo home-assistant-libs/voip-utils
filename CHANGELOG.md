@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
+- Add `queue_audio` and `wait_for_queued_audio` to `RtpDatagramProtocol`, to send audio from the event loop without blocking a thread
+- Add the `opus_payload_type` property to `RtpDatagramProtocol`, to set the negotiated payload type for received and sent audio
+- Send mono Opus on incoming calls unless the caller's offer has `stereo=1` (RFC 7587); calls we place stay stereo
+- Send the last partial frame of an audio stream padded to a whole frame
 - Ignore SIP keep-alives of only CRLFs (RFC 5626), which Yealink phones send every 30 s and which logged an error each time
+- Remove the trailing blank line from SDP answers, found with Linphone
 
 ## 0.5.1
 
