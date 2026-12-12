@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import secrets
+import socket
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -120,6 +123,15 @@ class SipEndpoint:
         port_part = f":{self.port}" if self.port != SIP_PORT else ""
         return f"{self.scheme}:{user_part}{self.host}{port_part}"
 
+    @property
+    def name_addr(self) -> str:
+        """Return the name and URI without dialog parameters."""
+        return (
+            self.sip_header.split(">", 1)[0] + ">"
+            if "<" in self.sip_header
+            else f"<{self.uri}>"
+        )
+
 
 @dataclass
 class SipMessage:
@@ -195,6 +207,14 @@ class CallInfo:
     peer_address: Tuple[str, int] | None = None
     # OPUS channels to send, from the caller's offer. Calls we placed stay stereo.
     opus_channels: int = 2
+    local_cseq: int = 0
+
+    @property
+    def call_id(self) -> str:
+        header = get_header(self.headers, "call-id")
+        if header is None:
+            raise VoipError("Missing SIP Call-ID")
+        return header[1]
 
     @property
     def caller_rtcp_port(self) -> int:
@@ -234,6 +254,25 @@ class CallInfo:
     def local_rtcp_port(self) -> int | None:
         """Get the local RTCP port."""
         return self.local_rtp_port + 1 if self.local_rtp_port is not None else None
+
+
+# Registration lifetime granted when a REGISTER asks for none, in seconds
+_REGISTER_EXPIRES = 3600
+
+
+@dataclass
+class RegistrationInfo:
+    """Information gathered from a REGISTER message."""
+
+    # From header: the same URI identifies the caller when this phone places a call
+    caller_endpoint: SipEndpoint
+    # None when the request only queries or removes all bindings
+    contact_endpoint: SipEndpoint | None
+    headers: dict[str, str]
+    # Source address of the datagram the REGISTER arrived on
+    peer_address: Tuple[str, int]
+    # Seconds the registration lasts. 0 removes it.
+    expires: int
 
 
 @dataclass
@@ -292,6 +331,34 @@ def parse_via_header(value: str) -> Optional[Tuple[str, int]]:
     port_str = match.group("port")
     port = int(port_str) if port_str is not None else SIP_PORT
     return host, port
+
+
+_REQUEST_URI_HOST = re.compile(
+    r"\w+:(?:[^@]*@)?(?P<host>\[[^\]]*\]|[^:;?\[\]]+)(?::\d+)?(?:[;?].*)?"
+)
+_HOSTNAME_LABEL = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
+
+
+def parse_request_uri_host(request_uri: str) -> str:
+    """Get the host of a Request-URI. Bracketed IPv6 hosts keep their brackets."""
+    match = _REQUEST_URI_HOST.fullmatch(request_uri)
+    if match is None:
+        raise ValueError("Receiver URI did not match expected pattern")
+    return match.group("host")
+
+
+def is_hostname(host: str) -> bool:
+    """Check if a string is a syntactically valid DNS hostname.
+
+    This only checks the syntax. The name is never resolved.
+    """
+    labels = host.removesuffix(".").split(".")
+    return (
+        len(host) <= 253
+        and all(_HOSTNAME_LABEL.fullmatch(label) for label in labels)
+        # Keeps malformed IPv4 literals such as 192.168.1.999 out
+        and not labels[-1].isdigit()
+    )
 
 
 def parse_incoming_via(
@@ -397,19 +464,81 @@ def get_opus_channels(body: str, payload_type: int) -> int:
     return 1
 
 
+def get_offered_opus_audio(body: str) -> tuple[int, int] | None:
+    """Get the RTP port and OPUS payload type of the first OPUS audio offered.
+
+    Only formats listed on an enabled m=audio line count, in the order of
+    preference that line gives. An rtpmap belongs to the media section it
+    appears in, and OPUS always has a 48 kHz clock (RFC 7587).
+    """
+    sections: list[tuple[str, int, list[str], dict[str, str]]] = []
+    for line in body.splitlines():
+        key, _, value = line.strip().partition("=")
+        if key == "m":
+            parts = value.split()
+            if len(parts) >= 4 and parts[1].isdigit() and parts[2] == "RTP/AVP":
+                sections.append((parts[0], int(parts[1]), parts[3:], {}))
+            else:
+                sections.append(("", 0, [], {}))
+        elif key == "a" and value.startswith("rtpmap:") and sections:
+            # a=rtpmap:123 opus/48000/2
+            codec_parts = value.split(":", maxsplit=1)[1].split()
+            if len(codec_parts) > 1:
+                sections[-1][3][codec_parts[0]] = codec_parts[1].lower()
+
+    for media, port, formats, rtpmaps in sections:
+        # Port 0 declines the stream (RFC 3264)
+        if media != "audio" or not 0 < port <= 65535:
+            continue
+        for payload_type in formats:
+            encoding = rtpmaps.get(payload_type, "")
+            if (
+                payload_type.isdigit()
+                and int(payload_type) < 128
+                and encoding in ("opus/48000", "opus/48000/2")
+            ):
+                return port, int(payload_type)
+    return None
+
+
 def get_header(headers: dict[str, str], name: str) -> tuple[str, str] | None:
     """Get a header entry using a case insensitive key comparison."""
     return next(((k, v) for k, v in headers.items() if k.lower() == name.lower()), None)
 
 
+def _via(endpoint: SipEndpoint) -> str:
+    return f"SIP/2.0/UDP {endpoint.host}:{endpoint.port};branch=z9hG4bK{secrets.token_hex(12)}"
+
+
+@dataclass
+class _OutgoingInvite:
+    call: CallInfo
+    uri: str
+    via: str
+    cseq: int
+    ack_via: str | None = None
+    expired: asyncio.TimerHandle | None = None
+
+
 class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
     """UDP server for the Session Initiation Protocol (SIP)."""
 
-    def __init__(self, sdp_info: SdpInfo) -> None:
-        """Set up SIP server."""
+    def __init__(self, sdp_info: SdpInfo, advertised_ip: str | None = None) -> None:
+        """Set up SIP server.
+
+        advertised_ip is the IPv4 address put in the SDP answer of incoming
+        calls. Set it when the address the caller reaches us on differs from
+        the one in the Request-URI, such as behind NAT or a container port
+        mapping.
+        """
+        if advertised_ip is not None and not is_ipv4_address(advertised_ip):
+            raise ValueError(f"Advertised IP is not an IPv4 address: {advertised_ip}")
         self.sdp_info = sdp_info
+        self.advertised_ip = advertised_ip
         self.transport = None
-        self._outgoing_calls: dict[str, int] = {}
+        self._outgoing_calls: dict[str, _OutgoingInvite] = {}
+        self._tag_key = secrets.token_bytes(16)
+        self.remote_hangup_callback: Callable[[CallInfo], None] | None = None
 
     def outgoing_call(
         self,
@@ -425,7 +554,9 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
         session_id = str(time.monotonic_ns())
         session_version = session_id
         call_id = session_id
-        self._register_outgoing_call(call_id, rtp_port)
+        via = _via(source)
+        cseq = secrets.randbelow(2**30) + 1
+        local_endpoint = SipEndpoint(f"{source.name_addr};tag={secrets.token_hex(8)}")
 
         sdp_lines = [
             "v=0",
@@ -450,12 +581,13 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
         invite_lines = [
             f"INVITE {destination.uri} SIP/2.0",
-            f"Via: SIP/2.0/UDP {source.host}:{source.port}",
-            f"From: {source.sip_header}",
-            f"Contact: {source.sip_header}",
-            f"To: {destination.sip_header}",
+            f"Via: {via}",
+            f"From: {local_endpoint.sip_header}",
+            f"Contact: {source.name_addr}",
+            f"To: {destination.name_addr}",
             f"Call-ID: {call_id}",
-            "CSeq: 50 INVITE",
+            f"CSeq: {cseq} INVITE",
+            "Max-Forwards: 70",
             f"User-Agent: {VOIP_UTILS_AGENT} 1.0",
             "Allow: INVITE, ACK, OPTIONS, CANCEL, BYE, SUBSCRIBE, NOTIFY, INFO, REFER, UPDATE",
             "Accept: application/sdp, application/dtmf-relay",
@@ -480,28 +612,44 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
         invite_msg = SipMessage.parse_sip(invite_text, False)
 
-        return CallInfo(
+        call = CallInfo(
             caller_endpoint=destination,
-            local_endpoint=source,
+            local_endpoint=local_endpoint,
             caller_rtp_port=rtp_port,
             server_ip=source.host,
             headers=invite_msg.headers,
             contact_endpoint=contact,
+            local_cseq=cseq,
         )
+        self._outgoing_calls[call_id] = _OutgoingInvite(
+            call, destination.uri, via, cseq
+        )
+        return call
 
     def hang_up(self, call_info: CallInfo):
         """Hang up the call when finished"""
+        self._send_bye(call_info)
+        self._end_outgoing_call(call_info.call_id)
+        self.on_hangup(call_info)
+
+    def _send_bye(self, call_info: CallInfo):
         if self.transport is None:
             raise RuntimeError("No transport available for sending hangup.")
 
-        call_id = get_header(call_info.headers, "call-id")[1]
+        call_id = call_info.call_id
+        call_info.local_cseq += 1
+        target = call_info.contact_endpoint if call_info.peer_address else None
+        via_endpoint = call_info.local_endpoint
+        if call_info.peer_address and call_info.local_rtp_port is None:
+            via_endpoint = self._local_contact(call_info)
         bye_lines = [
-            f"BYE {call_info.caller_endpoint.uri} SIP/2.0",
-            f"Via: SIP/2.0/UDP {call_info.local_endpoint.host}:{call_info.local_endpoint.port}",
+            f"BYE {(target or call_info.caller_endpoint).uri} SIP/2.0",
+            f"Via: {_via(via_endpoint)}",
             f"From: {call_info.local_endpoint.sip_header}",
             f"To: {call_info.caller_endpoint.sip_header}",
             f"Call-ID: {call_id}",
-            "CSeq: 51 BYE",
+            f"CSeq: {call_info.local_cseq} BYE",
+            "Max-Forwards: 70",
             f"User-Agent: {VOIP_UTILS_AGENT} 1.0",
             "Content-Length: 0",
             "",
@@ -511,13 +659,13 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
         bye_bytes = bye_text.encode("utf-8")
         self.transport.sendto(bye_bytes, get_response_address(call_info))
 
-        self._end_outgoing_call(call_id)
-        self.on_hangup(call_info)
-
     def cancel_call(self, call_info: CallInfo):
         """Cancel an outgoing call while it's still ringing."""
         if self.transport is None:
             raise RuntimeError("No transport available for sending cancel.")
+        if call_info.local_rtp_port is not None:
+            self.hang_up(call_info)
+            return
 
         required_headers = ("via", "from", "to", "call-id")
 
@@ -535,6 +683,7 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
             + cancel_headers
             + [
                 f"{cseq_header}: {cseq_num} CANCEL",
+                "Max-Forwards: 70",
                 f"User-Agent: {VOIP_UTILS_AGENT} 1.0",
                 "Content-Length: 0",
                 "",
@@ -546,20 +695,22 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
         self.transport.sendto(cancel_bytes, get_response_address(call_info))
 
-        self._end_outgoing_call(get_header(call_info.headers, "call-id")[1])
+        call_id = call_info.call_id
+        if invite := self._outgoing_calls.get(call_id):
+            self._expire_invite(call_id, invite)
         self.on_hangup(call_info)
 
-    def _register_outgoing_call(self, call_id: str, rtp_port: int):
-        """Register the RTP port associated with an outgoing call."""
-        self._outgoing_calls[call_id] = rtp_port
-
-    def _get_call_rtp_port(self, call_id: str) -> int | None:
-        """Get the RTP port associated with an outgoing call."""
-        return self._outgoing_calls.get(call_id)
+    def _expire_invite(self, call_id: str, invite: _OutgoingInvite):
+        """Keep the transaction long enough to ACK retransmitted final responses."""
+        if invite.expired is None:
+            invite.expired = asyncio.get_running_loop().call_later(
+                32, self._end_outgoing_call, call_id
+            )
 
     def _end_outgoing_call(self, call_id: str):
         """Register the end of an outgoing call."""
-        self._outgoing_calls.pop(call_id, None)
+        if (invite := self._outgoing_calls.pop(call_id, None)) and invite.expired:
+            invite.expired.cancel()
 
     def connection_made(self, transport):
         """Server ready."""
@@ -649,170 +800,39 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
                 _LOGGER.debug("Incoming call from endpoint=%s", caller_endpoint)
 
-                # Extract caller's RTP port from SDP.
-                # See: https://datatracker.ietf.org/doc/html/rfc2327
-                caller_rtp_port: Optional[int] = None
-                opus_payload_type = OPUS_PAYLOAD_TYPE
-                body_lines = smsg.body.splitlines()
-                for line in body_lines:
-                    line = line.strip()
-                    if line:
-                        key, value = line.split("=", maxsplit=1)
-                        if key == "m":
-                            parts = value.split()
-                            if parts[0] == "audio":
-                                caller_rtp_port = int(parts[1])
-                        elif key == "a" and value.startswith("rtpmap:"):
-                            # a=rtpmap:123 opus/48000/2
-                            codec_str = value.split(":", maxsplit=1)[1]
-                            codec_parts = codec_str.split()
-                            if (len(codec_parts) > 1) and (
-                                codec_parts[1].lower().startswith("opus")
-                            ):
-                                opus_payload_type = int(codec_parts[0])
-                                _LOGGER.debug(
-                                    "Detected OPUS payload type as %s",
-                                    opus_payload_type,
-                                )
+                server_ip = self._incoming_server_ip(smsg.request_uri, addr)
 
-                if caller_rtp_port is None:
-                    raise VoipError("No caller RTP port")
-
-                # Extract host from ruri
-                # sip:user@123.123.123.123:1234
-                re_splituri = re.compile(
-                    r"(?P<scheme>\w+):"  # Scheme
-                    + r"(?:(?P<user>[\w\.]+):?(?P<password>[\w\.]+)?@)?"  # User:Password
-                    + r"\[?(?P<host>"  # Begin group host
-                    + r"(?:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})|"  # IPv4 address Host Or
-                    + r"(?:(?:[0-9a-fA-F]{1,4}):){7}[0-9a-fA-F]{1,4}|"  # IPv6 address Host Or
-                    + r"(?:(?:[0-9A-Za-z]+\.)+[0-9A-Za-z]+)"  # Hostname string
-                    + r")\]?:?"  # End group host
-                    + r"(?P<port>\d{1,6})?"  # port
-                    + r"(?:\;(?P<params>[^\?]*))?"  # parameters
-                    + r"(?:\?(?P<headers>.*))?"  # headers
+                # See: https://datatracker.ietf.org/doc/html/rfc4566
+                offer = get_offered_opus_audio(smsg.body)
+                caller_rtp_port, opus_payload_type = offer or (0, OPUS_PAYLOAD_TYPE)
+                call_info = CallInfo(
+                    caller_endpoint=caller_endpoint,
+                    local_endpoint=local_endpoint,
+                    caller_rtp_port=caller_rtp_port,
+                    server_ip=server_ip,
+                    headers=smsg.headers,
+                    opus_payload_type=opus_payload_type,
+                    contact_endpoint=contact_endpoint,
+                    via_host=via_host,
+                    via_port=via_port,
+                    peer_address=addr,
+                    opus_channels=get_opus_channels(smsg.body, opus_payload_type),
                 )
-                re_uri = re_splituri.search(smsg.request_uri)
-                if re_uri is None:
-                    raise ValueError("Receiver URI did not match expected pattern")
-
-                server_ip = re_uri.group("host")
-                if not is_ipv4_address(server_ip):
-                    raise VoipError(f"Invalid IPv4 address in {smsg.request_uri}")
-
-                self.on_call(
-                    CallInfo(
-                        caller_endpoint=caller_endpoint,
-                        local_endpoint=local_endpoint,
-                        caller_rtp_port=caller_rtp_port,
-                        server_ip=server_ip,
-                        headers=smsg.headers,
-                        opus_payload_type=opus_payload_type,
-                        contact_endpoint=contact_endpoint,
-                        via_host=via_host,
-                        via_port=via_port,
-                        peer_address=addr,
-                        opus_channels=get_opus_channels(smsg.body, opus_payload_type),
+                if offer is None:
+                    # Audio in any other codec would reach the OPUS decoder
+                    _LOGGER.warning(
+                        "Rejecting call from %s: no OPUS audio offered",
+                        caller_endpoint.uri,
                     )
-                )
+                    self._reject_invite(call_info)
+                    return
+
+                _LOGGER.debug("Detected OPUS payload type as %s", opus_payload_type)
+                self.on_call(call_info)
             elif method is None:
-                # A response belongs to a call we placed. Anything else is
-                # unsolicited, and acting on it would start a call that no
-                # outgoing INVITE of ours corresponds to.
-                response_call_id = smsg.headers.get("call-id")
-                if (
-                    response_call_id is None
-                    or self._get_call_rtp_port(response_call_id) is None
-                ):
-                    _LOGGER.debug(
-                        "Ignoring response for unknown call-id [%s]", response_call_id
-                    )
-                    return
-
-                _LOGGER.debug("Received response [%s]", message)
-                is_ok = smsg.code == "200" and smsg.reason == "OK"
-                if smsg.code == "487":
-                    # A 487 Request Terminated will be sent in response to a Cancel message
-                    _LOGGER.debug("Got 487 Request Terminated")
-                    caller_endpoint = None
-                    if smsg.headers.get("to") is not None:
-                        caller_endpoint = SipEndpoint(smsg.headers.get("to", ""))
-                    else:
-                        caller_endpoint = get_sip_endpoint(
-                            caller_ip, port=caller_sip_port
-                        )
-                    cseq_num = get_header(smsg.headers, "cseq")[1].split()[0]
-                    ack_lines = [
-                        f"ACK {caller_endpoint.uri} SIP/2.0",
-                        f"Via: {smsg.headers['via']}",
-                        f"From: {smsg.headers['from']}",
-                        f"To: {smsg.headers['to']}",
-                        f"Call-ID: {smsg.headers['call-id']}",
-                        f"CSeq: {cseq_num} ACK",
-                        f"User-Agent: {VOIP_UTILS_AGENT} 1.0",
-                        "Content-Length: 0",
-                    ]
-                    ack_text = _CRLF.join(ack_lines) + _CRLF
-                    ack_bytes = ack_text.encode("utf-8")
-                    self.transport.sendto(ack_bytes, addr)
-                    return
-                if not is_ok:
-                    _LOGGER.debug("Received non-OK response [%s]", message)
-                    return
-
-                _LOGGER.debug("Got OK message")
-                if not self._is_response_type(smsg, "invite"):
-                    # This will happen if/when we hang up.
-                    _LOGGER.debug("Got response for non-invite message")
-                    return
-
-                _LOGGER.debug("Got invite response")
-                rtp_info = get_rtp_info(smsg.body)
-                remote_rtp_ip = rtp_info.rtp_ip
-                remote_rtp_port = rtp_info.rtp_port
-                opus_payload_type = rtp_info.payload_type
-                caller_endpoint = None
-                if smsg.headers.get("to") is not None:
-                    caller_endpoint = SipEndpoint(smsg.headers.get("to", ""))
-                else:
-                    caller_endpoint = get_sip_endpoint(caller_ip, port=caller_sip_port)
-                # The From header should give us the URI used for identifying the device
-                local_endpoint = None
-                if smsg.headers.get("from") is not None:
-                    local_endpoint = SipEndpoint(smsg.headers.get("from", ""))
-                else:
-                    local_endpoint = get_sip_endpoint(caller_ip, port=caller_sip_port)
-
-                _LOGGER.debug("Outgoing call to endpoint=%s", caller_endpoint)
-                ack_lines = [
-                    f"ACK {caller_endpoint.uri} SIP/2.0",
-                    f"Via: SIP/2.0/UDP {local_endpoint.host}:{local_endpoint.port}",
-                    f"From: {local_endpoint.sip_header}",
-                    f"To: {smsg.headers['to']}",
-                    f"Call-ID: {smsg.headers['call-id']}",
-                    "CSeq: 50 ACK",
-                    f"User-Agent: {VOIP_UTILS_AGENT} 1.0",
-                    "Content-Length: 0",
-                ]
-                ack_text = _CRLF.join(ack_lines) + _CRLF
-                ack_bytes = ack_text.encode("utf-8")
-                self.transport.sendto(ack_bytes, (caller_ip, caller_sip_port))
-
-                # The call been answered, proceed with desired action here
-                local_rtp_port = self._get_call_rtp_port(smsg.headers["call-id"])
-                self.on_call(
-                    CallInfo(
-                        caller_endpoint=caller_endpoint,
-                        local_endpoint=local_endpoint,
-                        caller_rtp_port=remote_rtp_port,
-                        server_ip=remote_rtp_ip,
-                        headers=smsg.headers,
-                        opus_payload_type=opus_payload_type,  # Should probably update this to eventually support more codecs
-                        local_rtp_ip=local_endpoint.host,
-                        local_rtp_port=local_rtp_port,
-                        peer_address=addr,
-                    )
-                )
+                self._handle_invite_response(smsg, addr)
+            elif method == "register":
+                self._answer_register(smsg, addr)
             elif method == "bye":
                 # Acknowlege the BYE message when the remote party hangs up
                 _LOGGER.debug("Received BYE message: %s", message)
@@ -865,6 +885,7 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                     f"CSeq: {smsg.headers['cseq']}",
                     f"User-Agent: {VOIP_UTILS_AGENT} 1.0",
                     "Content-Length: 0",
+                    "",
                 ]
                 ok_text = _CRLF.join(ok_lines) + _CRLF
                 ok_bytes = ok_text.encode("utf-8")
@@ -888,9 +909,138 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
                 # Cleanup any necessary call state
                 self.on_hangup(call_info)
+                if self.remote_hangup_callback is not None:
+                    self.remote_hangup_callback(call_info)
 
         except Exception:
             _LOGGER.exception("Unexpected error handling SIP message")
+
+    def _incoming_server_ip(self, request_uri: str, addr: Tuple[str, int]) -> str:
+        """Get our IPv4 address for the SDP answer to an incoming INVITE."""
+        host = parse_request_uri_host(request_uri)
+        host_is_ipv4 = is_ipv4_address(host)
+        if not host_is_ipv4 and not is_hostname(host):
+            raise VoipError(f"Invalid IPv4 address or hostname in {request_uri}")
+        if self.advertised_ip is not None:
+            return self.advertised_ip
+        if host_is_ipv4:
+            return host
+
+        # The caller chose the name, so it is not resolved. Use the address the
+        # INVITE arrived on instead.
+        if local_ip := self._local_ipv4_for(addr):
+            return local_ip
+        raise VoipError(
+            f"No local IPv4 address for hostname in {request_uri}; set advertised_ip"
+        )
+
+    def _local_ipv4_for(self, addr: Tuple[str, int]) -> str | None:
+        """Get the local IPv4 address that datagrams to addr leave from."""
+        if self.transport is not None:
+            sockname = self.transport.get_extra_info("sockname")
+            if sockname and sockname[0] != "0.0.0.0" and is_ipv4_address(sockname[0]):
+                return sockname[0]
+
+        if not is_ipv4_address(addr[0]):
+            return None
+
+        # Connecting a UDP socket only selects a route. It sends nothing.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            try:
+                sock.connect(addr[:2])
+                local_ip = sock.getsockname()[0]
+            except OSError:
+                return None
+        return local_ip if local_ip != "0.0.0.0" else None
+
+    def _reject_invite(self, call_info: CallInfo):
+        """Send 488 Not Acceptable Here for an INVITE whose offer we cannot use."""
+        if self.transport is None:
+            return
+
+        headers = call_info.headers
+        to_header = self._tagged_to(headers)
+        reject_lines = [
+            "SIP/2.0 488 Not Acceptable Here",
+            f"Via: {headers['via']}",
+            f"From: {headers['from']}",
+            f"To: {to_header}",
+            f"Call-ID: {headers['call-id']}",
+            f"CSeq: {headers['cseq']}",
+            f'Warning: 305 {call_info.server_ip} "Incompatible media format"',
+            f"User-Agent: {VOIP_UTILS_AGENT} 1.0",
+            "Content-Length: 0",
+            "",
+            "",
+        ]
+        self.transport.sendto(
+            _CRLF.join(reject_lines).encode("utf-8"), get_response_address(call_info)
+        )
+
+    def _handle_invite_response(self, response: SipMessage, addr: Tuple[str, int]):
+        if self.transport is None:
+            return
+        headers = response.headers
+        call_id = headers.get("call-id", "")
+        invite = self._outgoing_calls.get(call_id)
+        if not invite or headers.get("cseq", "").split() != [
+            str(invite.cseq),
+            "INVITE",
+        ]:
+            return
+        status = int(response.code or 0)
+        if not 200 <= status < 700:
+            return
+
+        call = invite.call
+        accepted = status < 300
+        target = (
+            SipEndpoint(headers["contact"])
+            if accepted and "contact" in headers
+            else None
+        )
+        if accepted and invite.ack_via is None:
+            invite.ack_via = _via(call.local_endpoint)
+        ack = [
+            f"ACK {target.uri if target else invite.uri} SIP/2.0",
+            f"Via: {invite.ack_via if accepted else invite.via}",
+            f"From: {call.local_endpoint.sip_header}",
+            f"To: {headers['to']}",
+            f"Call-ID: {call_id}",
+            f"CSeq: {invite.cseq} ACK",
+            "Max-Forwards: 70",
+            "Content-Length: 0",
+            "",
+            "",
+        ]
+        self.transport.sendto(_CRLF.join(ack).encode(), addr)
+
+        if not accepted:
+            self._expire_invite(call_id, invite)
+            return
+        if call.local_rtp_port is not None:
+            return
+
+        call.caller_endpoint = SipEndpoint(headers["to"])
+        call.contact_endpoint = target
+        call.peer_address = addr
+        call.headers = headers
+        call.local_rtp_ip = call.local_endpoint.host
+        call.local_rtp_port = call.caller_rtp_port
+        if invite.expired:
+            self._send_bye(call)
+            return
+
+        rtp = get_rtp_info(response.body)
+        audio = get_offered_opus_audio(response.body)
+        if not rtp.rtp_ip or audio is None:
+            _LOGGER.warning("No usable audio in SIP answer")
+            self._send_bye(call)
+            self._expire_invite(call_id, invite)
+            return
+        call.caller_rtp_port, call.opus_payload_type = audio
+        call.server_ip = rtp.rtp_ip
+        self.on_call(call)
 
     @abstractmethod
     def on_call(self, call_info: CallInfo):
@@ -899,12 +1049,106 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
     def on_hangup(self, call_info: CallInfo):
         """Handle the end of a call."""
 
-    def _is_response_type(self, msg: SipMessage, resp_type: str) -> bool:
-        """Return whether or not the response message is for the given type."""
-        return (
-            msg is not None
-            and "cseq" in msg.headers
-            and resp_type.lower() in msg.headers["cseq"].lower()
+    def is_valid_registration(self, registration: RegistrationInfo) -> bool:
+        """Return True to accept a REGISTER. Registrations are refused by default.
+
+        Phones such as Yealink place no call at all, not even to an IP address,
+        until their account is registered. Override this to let them register.
+        """
+        return False
+
+    def _answer_register(self, smsg: SipMessage, addr: Tuple[str, int]) -> None:
+        """Answer a REGISTER with 200 OK, or 403 Forbidden if it is not valid.
+
+        Only the binding the request asks for is confirmed. No bindings are
+        stored, so calls to the phone keep using the address configured for it.
+        """
+        assert self.transport is not None
+        from_header = smsg.headers.get("from")
+        if not from_header:
+            raise VoipError("REGISTER without From header")
+
+        contact = smsg.headers.get("contact")
+        contact_endpoint = (
+            SipEndpoint(contact) if contact and contact.strip() != "*" else None
+        )
+        expires_str = smsg.headers.get("expires", "")
+        if contact_endpoint is not None and contact_endpoint.header_parameters:
+            # A Contact expires parameter overrides the Expires header (RFC 3261 10.2.1.1)
+            expires_str = contact_endpoint.header_parameters.get("expires", expires_str)
+        expires = (
+            int(expires_str) if expires_str.strip().isdigit() else _REGISTER_EXPIRES
+        )
+
+        registration = RegistrationInfo(
+            caller_endpoint=SipEndpoint(from_header),
+            contact_endpoint=contact_endpoint,
+            headers=smsg.headers,
+            peer_address=addr,
+            expires=expires,
+        )
+        valid_contact = contact != "*" or smsg.headers.get("expires") == "0"
+        own_account = (
+            SipEndpoint(smsg.headers["to"]).uri == registration.caller_endpoint.uri
+        )
+        accepted = (
+            valid_contact and own_account and self.is_valid_registration(registration)
+        )
+
+        to_header = self._tagged_to(smsg.headers)
+        status = "200 OK" if accepted else "403 Forbidden"
+        if not valid_contact:
+            status = "400 Bad Request"
+        response_lines = [
+            f"SIP/2.0 {status}",
+            f"Via: {smsg.headers.get('via', '')}",
+            f"From: {from_header}",
+            f"To: {to_header}",
+            f"Call-ID: {smsg.headers.get('call-id', '')}",
+            f"CSeq: {smsg.headers.get('cseq', '')}",
+        ]
+        if accepted and contact_endpoint is not None and expires > 0:
+            response_lines.append(
+                f"Contact: <{contact_endpoint.uri}>;expires={expires}"
+            )
+        if accepted:
+            response_lines.append(f"Expires: {expires}")
+        response_lines += [f"User-Agent: {VOIP_UTILS_AGENT} 1.0", "Content-Length: 0"]
+        response_bytes = (_CRLF.join(response_lines) + _CRLF + _CRLF).encode("utf-8")
+
+        # The same rule as responses to calls: the transport source wins, and
+        # Via gives only its port when its host matches that source.
+        response_address = addr
+        via = parse_via_header(smsg.headers.get("via", ""))
+        if via is not None and via[0] == addr[0]:
+            response_address = (addr[0], via[1])
+
+        _LOGGER.debug(
+            "%s REGISTER from %s for %s",
+            "Accepted" if accepted else "Refused",
+            addr,
+            registration.caller_endpoint.uri,
+        )
+        self.transport.sendto(response_bytes, response_address)
+
+    def _tagged_to(self, headers: dict[str, str]) -> str:
+        to_header = headers["to"]
+        if "tag" in (SipEndpoint(to_header).header_parameters or {}):
+            return to_header
+        # A retransmitted request must receive the same To tag.
+        dialog = "\x00".join((headers["call-id"], headers["from"], to_header)).encode()
+        tag = hashlib.blake2s(dialog, key=self._tag_key, digest_size=8).hexdigest()
+        return f"{to_header};tag={tag}"
+
+    def _local_contact(self, call: CallInfo) -> SipEndpoint:
+        """Get the local signaling address for an incoming dialog."""
+        assert self.transport is not None
+        sockname = self.transport.get_extra_info("sockname")
+        sip_port = (
+            sockname[1] if isinstance(sockname, tuple) else call.local_endpoint.port
+        )
+        return get_sip_endpoint(
+            call.server_ip, sip_port, username=call.local_endpoint.username
         )
 
     def answer(
@@ -933,26 +1177,8 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
         ]
         body = _CRLF.join(body_lines)
 
-        to_header = SipEndpoint(call_info.headers["to"])
-        # Check if the TO header already includes a tag
-        if "tag" not in to_header.header_parameters:
-            new_params = (
-                to_header.header_parameters.copy()
-                if to_header.header_parameters
-                else {}
-            )
-            new_params["tag"] = secrets.token_hex(8)
-            to_header = get_sip_endpoint(
-                host=to_header.host,
-                port=to_header.port if to_header.port != SIP_PORT else None,
-                scheme=to_header.scheme,
-                username=to_header.username,
-                description=to_header.description,
-                uri_parameters=to_header.uri_parameters,
-                uri_headers=to_header.uri_headers,
-                header_parameters=new_params,
-            )
-
+        to_header = SipEndpoint(self._tagged_to(call_info.headers))
+        call_info.local_endpoint = to_header
         response_headers = {
             "Via": call_info.headers["via"],
             "From": call_info.headers["from"],
@@ -961,7 +1187,7 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
             "Content-Type": "application/sdp",
             "Content-Length": len(body),
             "CSeq": call_info.headers["cseq"],
-            "Contact": call_info.headers["contact"],
+            "Contact": self._local_contact(call_info).name_addr,
             "User-Agent": f"{self.sdp_info.username} {self.sdp_info.id} {self.sdp_info.version}",
             "Allow": "INVITE, ACK, BYE, CANCEL, OPTIONS",
         }
