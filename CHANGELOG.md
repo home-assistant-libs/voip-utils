@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 ### Desk phone registration
 
@@ -14,9 +14,9 @@ Applications can set the advertised IPv4 address and the range of incoming RTP a
 
 Set `remote_hangup_callback` to receive a notification when the peer hangs up over SIP.
 
-### Call bridge
+### Two-phone intercom
 
-`CallBridge` calls two SIP endpoints and relays the Opus audio between them, for example as an intercom. Each call has its own RTP port pair, and the ordinary call handling never sees the bridged calls. Pass `on_answer` and `on_end` to `outgoing_call` to own the media of an outgoing call.
+Use `CallBridge` to ring two SIP phones and connect their audio when both answer. Each phone can use its own Opus payload type. If one phone declines or hangs up, the bridge ends the other call.
 
 ### Bug fixes
 
