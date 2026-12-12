@@ -129,7 +129,7 @@ class RtpOpusOutput:
     _rtp_timestamp: int = 0
     _rtp_ssrc: int = 0
 
-    _encoder: opuslib.api.encoder.Encoder = None
+    _encoder: opuslib.Encoder = None
     _audio_buffer: bytes = None  # type: ignore[assignment]
     _resample_state: Any = None
 
@@ -155,7 +155,7 @@ class RtpOpusOutput:
         )
 
         # Set up OPUS encoder for VoIP
-        self._encoder = opuslib.api.encoder.create_state(
+        self._encoder = opuslib.Encoder(
             self.opus_rate,
             self.opus_channels,
             opuslib.APPLICATION_VOIP,
@@ -173,12 +173,7 @@ class RtpOpusOutput:
         """Create RTP packet for silence frame."""
         audio_chunk = bytes(self.opus_bytes_per_frame)
         # Encode to OPUS packet
-        opus_bytes = opuslib.api.encoder.encode(
-            self._encoder,
-            audio_chunk,
-            self.opus_frame_size,
-            4000,  # recommended in opus docs
-        )
+        opus_bytes = self._encoder.encode(audio_chunk, self.opus_frame_size)
         # Add RTP header
         # See: https://en.wikipedia.org/wiki/Real-time_Transport_Protocol#Packet_header
         rtp_bytes = struct.pack(
@@ -259,12 +254,7 @@ class RtpOpusOutput:
             ]
 
             # Encode to OPUS packet
-            opus_bytes = opuslib.api.encoder.encode(
-                self._encoder,
-                audio_chunk,
-                self.opus_frame_size,
-                4000,  # recommended in opus docs
-            )
+            opus_bytes = self._encoder.encode(audio_chunk, self.opus_frame_size)
 
             # Add RTP header
             # See: https://en.wikipedia.org/wiki/Real-time_Transport_Protocol#Packet_header
